@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-SlideMaker AI — универсальный агент
-- Читает план из plan.json
-- Читает лекцию (из plan.json -> lecture_file)
-- Генерирует PPTX в шаблоне РУДН
-- Пытается GigaChat API (если ключ и баланс), но план берёт из plan.json
+SlideMaker AI — универсальный агент (версия 20)
+- Картинка на титуле — фоном (нижний слой)
+- Заголовок на титуле уменьшен
+- «Лекция» → «Отчёт»
+- Комментарии выводятся, если указаны
 """
 import json
 import copy
 import io
 import os
+from datetime import datetime
 from docx import Document
 from pptx import Presentation
 from pptx.util import Pt
@@ -18,13 +19,9 @@ from pptx.oxml.ns import qn
 from pptx.enum.text import PP_ALIGN
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-PLAN_FILE = "plan_lecture2.json"
+PLAN_FILE = "plan_project.json"
 TEMPLATE_FILE = "template.pptx"
 TITLE_IMAGE = "images/title_abstract.jpeg"
-SLIDE_IMAGES = {
-    "ципф": "images/words_frequency.jpeg",
-    "метод": "images/linguist_computer.jpeg",
-}
 
 GREEN = RGBColor(0x00, 0x8A, 0x3E)
 BLUE = RGBColor(0x1F, 0x4E, 0x9C)
@@ -32,13 +29,36 @@ GREY = RGBColor(0x55, 0x55, 0x55)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 
+def unique_output_name(base):
+    if not os.path.exists(base):
+        return base
+    name, ext = os.path.splitext(base)
+    i = 2
+    while os.path.exists(f"{name}_{i}{ext}"):
+        i += 1
+    return f"{name}_{i}{ext}"
+
+
+def make_output_name(data):
+    out = data.get("output_file")
+    if out:
+        return unique_output_name(out)
+    ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
+    return unique_output_name(f"output_{ts}.pptx")
+
+
 def read_plan(path=PLAN_FILE):
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     plan = []
     for s in data["slides"]:
-        bullets = [(b[0], b[1] if len(b) > 1 else "") for b in s["bullets"]]
-        plan.append((s["title"], bullets))
+        bullets = []
+        for b in s["bullets"]:
+            if isinstance(b, list):
+                bullets.append((b[0], b[1] if len(b) > 1 else ""))
+            else:
+                bullets.append((b, ""))
+        plan.append((s["title"], bullets, s.get("image")))
     return data, plan
 
 
@@ -147,22 +167,40 @@ def clone_slide(prs, src_slide):
     return new_slide
 
 
-def fix_title_slide(slide, title_text):
+def fix_title_slide(slide, title_text, title_image=None):
     sw = slide.part.package.presentation_part.presentation.slide_width
     sh = slide.part.package.presentation_part.presentation.slide_height
+
+    # Убираем глобус и лишние картинки
     for pic in list(slide.shapes):
         if pic.shape_type == MSO_SHAPE_TYPE.PICTURE:
             if pic.width >= int(sw * 0.9): continue
             if pic.left < int(sw * 0.2) and pic.top > int(sh * 0.5): continue
             if pic.left > int(sw * 0.5):
                 pic._element.getparent().remove(pic._element)
-    new_pic = slide.shapes.add_picture(TITLE_IMAGE, 0, 0, sw, sh)
-    spTree = slide.shapes._spTree
-    spTree.remove(new_pic._element)
-    spTree.insert(2, new_pic._element)
+
+    # Картинка-фон на титуле: если передана — ставим на весь слайд в самый низ
+    if title_image and os.path.exists(title_image):
+        bg_pic = slide.shapes.add_picture(title_image, 0, 0, sw, sh)
+        spTree = slide.shapes._spTree
+        spTree.remove(bg_pic._element)
+        spTree.insert(2, bg_pic._element)
+    else:
+        # иначе — стандартная картинка
+        new_pic = slide.shapes.add_picture(TITLE_IMAGE, 0, 0, sw, sh)
+        spTree = slide.shapes._spTree
+        spTree.remove(new_pic._element)
+        spTree.insert(2, new_pic._element)
+
+    # Заголовок — белым, уменьшен, чтобы не уезжал
     for shp in slide.shapes:
         if shp.name == "Title 1" and shp.has_text_frame:
-            set_title(shp, title_text, size=30, color=WHITE)
+            set_title(shp, title_text, size=24, color=WHITE)
+            # сдвигаем и уменьшаем ширину, чтобы текст не вылезал
+            shp.left = int(sw * 0.12)
+            shp.width = int(sw * 0.76)
+
+    # Подзаголовок на зелёной полосе — «Отчёт»
     for shp in slide.shapes:
         if shp.name == "Subtitle 2" and shp.has_text_frame:
             if shp.top < int(sh * 0.5):
@@ -173,7 +211,7 @@ def fix_title_slide(slide, title_text):
                 p = tf.paragraphs[0]
                 p.alignment = PP_ALIGN.LEFT
                 r = p.add_run()
-                r.text = "Лекция 1"
+                r.text = "Отчёт"
                 set_run_font(r, 20, bold=True, color=WHITE)
 
 
@@ -185,6 +223,9 @@ def fix_slide_number(slide):
 
 
 def add_slide_image(slide, image_path):
+    if not os.path.exists(image_path):
+        print(f"  ВНИМАНИЕ: картинка не найдена: {image_path}")
+        return
     sw = slide.part.package.presentation_part.presentation.slide_width
     sh = slide.part.package.presentation_part.presentation.slide_height
     img_w = int(sw * 0.28); img_h = int(sh * 0.45)
@@ -201,12 +242,12 @@ def narrow_text_field(slide):
             shp.width = int(sw * 0.60)
 
 
-def generate_pptx(plan, title_text, output_file):
+def generate_pptx(plan, title_text, output_file, title_image=None):
     prs = Presentation(TEMPLATE_FILE)
     src_title = prs.slides[0]
     src_text = prs.slides[2]
     new_slides = []
-    for i, (title, bullets) in enumerate(plan):
+    for i, (title, bullets, image) in enumerate(plan):
         src = src_title if i == 0 else src_text
         new_slides.append(clone_slide(prs, src))
     xml_slides = prs.slides._sldIdLst
@@ -214,7 +255,7 @@ def generate_pptx(plan, title_text, output_file):
         rId = sld.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
         prs.part.drop_rel(rId)
         xml_slides.remove(sld)
-    for i, (new_slide, (title, bullets)) in enumerate(zip(new_slides, plan)):
+    for i, (new_slide, (title, bullets, image)) in enumerate(zip(new_slides, plan)):
         for shp in new_slide.shapes:
             if shp.name == "Title 1" and shp.has_text_frame:
                 set_title(shp, title, size=30 if i == 0 else 28)
@@ -224,28 +265,31 @@ def generate_pptx(plan, title_text, output_file):
                 set_text_placeholder(shp, bullets)
                 break
         if i == 0:
-            fix_title_slide(new_slide, title_text)
-        low = (title + " " + " ".join(b for b, _ in bullets)).lower()
-        for key, img in SLIDE_IMAGES.items():
-            if key in low:
-                add_slide_image(new_slide, img)
+            fix_title_slide(new_slide, title_text, title_image)
+        else:
+            if image:
+                add_slide_image(new_slide, image)
                 narrow_text_field(new_slide)
-                break
         fix_slide_number(new_slide)
     prs.save(output_file)
 
 
 def run_agent():
     print("=" * 50)
-    print("SlideMaker AI — универсальный агент (читает plan.json)")
+    print("SlideMaker AI — универсальный агент (версия 20)")
     print("=" * 50)
     data, plan = read_plan()
+    output_file = make_output_name(data)
+    # картинка-фон для титула: если в плане у первого слайда есть "image" — используем её
+    title_image = None
+    if plan and len(plan) > 0 and plan[0][2]:
+        title_image = plan[0][2]
     print(f"План: {PLAN_FILE} | слайдов: {len(plan)}")
-    print(f"Лекция: {data['lecture_file']}")
-    print(f"Выход: {data['output_file']}")
+    print(f"Лекция: {data.get('lecture_file', '(не указана)')}")
+    print(f"Выход: {output_file}")
     print("Генерирую PPTX...")
-    generate_pptx(plan, data["title"], data["output_file"])
-    print(f"Готово! Файл: {data['output_file']}")
+    generate_pptx(plan, data.get("title", "Презентация"), output_file, title_image)
+    print(f"Готово! Файл: {output_file}")
 
 
 if __name__ == "__main__":
